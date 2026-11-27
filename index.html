@@ -373,7 +373,7 @@ const store = {
 };
 
 /* ---------------- Tillstånd ---------------- */
-const S = { state:null, logs:[], tests:[], tab:"idag", session:null, view:null, editTest:null };
+const S = { state:null, logs:[], tests:[], tab:"idag", session:null, view:null, editTest:null, pick:null };
 const today = () => isoDate(new Date());
 function isoDate(d){ const z=n=>String(n).padStart(2,"0"); return `${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())}`; }
 function parseISO(s){ const [y,m,d]=s.split("-").map(Number); return new Date(y,m-1,d); }
@@ -510,6 +510,43 @@ function viewOnboard(){
 
 function plannedFor(dateStr){ return WEEK[parseISO(dateStr).getDay()]; }
 function doneOn(dateStr){ return sessionLogs().filter(l=>l.date===dateStr); }
+const DAYGEN = ["söndagens","måndagens","tisdagens","onsdagens","torsdagens","fredagens","lördagens"];
+function dayShort(ds){ return DAYNAMES[parseISO(ds).getDay()].toLowerCase(); }
+// Veckans sex pass i ordning. Varje sparat pass (utom Före golfrundan) bockar av den tidigaste
+// dagen i veckan med samma pass som inte är gjord, i första hand en dag som redan varit.
+// Det första ogjorda passet till och med idag blir förvalt, så att man kommer i fas igen.
+function weekPlan(){
+  const days = weekDays(), t = today();
+  const slots = days.filter(ds=>plannedFor(ds)).map(ds=>({date:ds, tpl:plannedFor(ds), by:null}));
+  const ses = sessionLogs().filter(l=>days.includes(l.date) && l.template!=="P").sort((a,b)=>a.date.localeCompare(b.date) || a.ts-b.ts);
+  const slotOf = new Map();
+  for(const l of ses){
+    const cand = slots.filter(s=>!s.by && s.tpl===l.template);
+    const s = cand.find(x=>x.date<=l.date) || cand[0];
+    if(s){ s.by = l; slotOf.set(l, s); }
+  }
+  return { slots, slotOf, next: slots.find(s=>!s.by && s.date<=t) || null };
+}
+function pickFor(wp){
+  const t = today();
+  if(S.pick && S.pick.date===t) return S.pick.tpl;
+  return wp.next ? wp.next.tpl : (plannedFor(t) || "L");
+}
+function passSelect(wp, cur){
+  const t = today(), plan = plannedFor(t), nx = wp.next;
+  const sel = h("select",{"aria-label":"Välj pass",style:"flex:1;min-width:0"}, ...Object.entries(TEMPLATES).map(([k,T])=>{
+    const note = nx && nx.tpl===k && nx.date<t ? ` · ${DAYGEN[parseISO(nx.date).getDay()]}, inte gjort` : plan===k ? " · dagens" : "";
+    return h("option",{value:k, selected:k===cur||null}, T.name+note);
+  }));
+  sel.addEventListener("change",()=>{ S.pick = {date:t, tpl:sel.value}; render(); });
+  return sel;
+}
+function planNote(wp, pick){
+  const t = today(), plan = plannedFor(t), nx = wp.next, tankt = `Tänkt idag: ${plan?TEMPLATES[plan].name:"vila"}.`;
+  if(nx && nx.date<t && pick===nx.tpl) return h("div",{class:"banner sun"}, h("p",{class:"small"}, h("b",{},"Ikapp: "), `${DAYGEN[parseISO(nx.date).getDay()]} pass blev inte gjort, så det är förvalt. ${tankt}`));
+  if(pick!==plan) return h("p",{class:"small muted"}, tankt);
+  return null;
+}
 
 function viewToday(v){
   if(S.session){ v.append(viewSession()); return; }
@@ -522,18 +559,21 @@ function viewToday(v){
     v.append(h("div",{class:"banner sun"}, h("h3",{},lastTest?"Dags för månadstest":"Gör ditt starttest"), h("p",{class:"small"},"Tar 10 minuter och visar hur din rörlighet förändras."), h("div",{}, h("button",{onclick:()=>go("tester")},"Till testerna"))));
   }
   // dagens pass
+  const wp = weekPlan(), pick = pickFor(wp), mine = wp.slots.find(s=>s.date===t);
   const card = h("div",{class:"card stack"});
   card.append(h("span",{class:"eyebrow"}, `Idag · ${fmtDate(t)}`));
-  if(plan){
-    const T = TEMPLATES[plan];
-    card.append(h("h2",{},T.name), h("p",{class:"muted"},T.desc),
-      h("div",{class:"row"}, h("span",{class:"tag"},`ca ${estMinutes(plan, st.phase, st.steps, st.settings.floor)} min`), h("span",{class:"tag"},`${T.items.length} övningar`), plan==="G"?h("span",{class:"tag golf"},"Golffokus"):null),
-      done.length ? h("p",{class:"ok"},"Klart för idag ✓") : null);
+  if(plan || wp.next || (S.pick && S.pick.date===t)){
+    const T = TEMPLATES[pick], again = done.some(l=>l.template===pick);
+    card.append(...[h("h2",{},T.name), h("p",{class:"muted"},T.desc),
+      h("div",{class:"row"}, h("span",{class:"tag"},`ca ${estMinutes(pick, st.phase, st.steps, st.settings.floor)} min`), h("span",{class:"tag"},`${T.items.length} övningar`), pick==="G"?h("span",{class:"tag golf"},"Golffokus"):null),
+      planNote(wp, pick),
+      mine && mine.by ? h("p",{class:"ok"}, mine.by.date===t ? "Dagens pass är gjort ✓" : mine.by.date<t ? `Dagens pass gjordes i förväg ${dayShort(mine.by.date)} ✓` : "Dagens pass är gjort ✓") : null,
+      !wp.next && mine && mine.by ? h("p",{class:"small muted"},"Du är i fas med veckan.") : null].filter(Boolean));
     const form = h("div",{class:"stack"}, h("p",{class:"small",style:"font-weight:600"},"Hur är formen idag?"));
     const r = h("div",{class:"row"});
-    r.append(h("button",{class:"primary",onclick:()=>startSession(plan)},done.length?"Gör passet igen":"Bra, starta passet"),
-             h("button",{onclick:()=>startSession("L")},"Trött eller öm: lätt pass"));
-    form.append(r); card.append(form);
+    r.append(h("button",{class:"primary",onclick:()=>startSession(pick)},again?"Gör passet igen":"Bra, starta passet"));
+    if(pick!=="L") r.append(h("button",{onclick:()=>startSession("L")},"Trött eller öm: lätt pass"));
+    form.append(r, h("div",{class:"row"}, h("span",{class:"small"},"Annat pass:"), passSelect(wp, pick))); card.append(form);
   } else {
     card.append(h("h2",{},"Vilodag"), h("p",{class:"muted"},"Kroppen anpassar sig under vilan. En promenad eller det lätta passet går bra om du vill röra på dig."),
       h("div",{class:"row"}, h("button",{onclick:()=>startSession("L")},"Lätt pass, ca 15 min")));
@@ -551,8 +591,8 @@ function viewToday(v){
   }
   // vecka
   const wk = weekDays();
-  const doneCount = wk.filter(d=>doneOn(d).length).length;
-  v.append(h("div",{class:"card kv"}, h("div",{class:"stat"},h("span",{class:"eyebrow"},"Pass denna vecka"),h("b",{},`${doneCount} / 6`)),
+  const doneCount = wp.slots.filter(s=>s.by).length;
+  v.append(h("div",{class:"card kv"}, h("div",{class:"stat"},h("span",{class:"eyebrow"},"Pass denna vecka"),h("b",{},`${doneCount} / ${wp.slots.length}`)),
     h("div",{class:"stat"},h("span",{class:"eyebrow"},"Promenad i veckan"),h("b",{},`${walkMinutesWeek(wk)} min`)),
     h("div",{class:"stat"},h("span",{class:"eyebrow"},"Fas"),h("b",{},String(st.phase+1)))));
 }
@@ -568,7 +608,8 @@ function runIntervals(){
   wake(true);
   playPlan(plan, ()=>{ wake(false); const d = walkDraft(); d.tags.interval = true; d.minutes = intervalMinutes(c); render(); toast("Intervallerna är klara. Fyll i minuterna och spara promenaden."); });
 }
-function walkDraft(){ return S.walkDraft || (S.walkDraft = {tags:{}, minutes:30}); }
+function walkDraft(){ return S.walkDraft || (S.walkDraft = {tags:{}, minutes:30, date:today()}); }
+function recentDays(n){ const now = new Date(); return Array.from({length:n},(_,i)=>isoDate(new Date(now.getFullYear(),now.getMonth(),now.getDate()-i))); }
 function walkCard(){
   const d = walkDraft(), wk = weekDays(), c = intervalCfg();
   const walks = S.logs.filter(l=>l.type==="walk" && wk.includes(l.date));
@@ -578,6 +619,9 @@ function walkCard(){
   WALK_TAGS.forEach(([k,l])=>{ const b = h("button",{class:"chip","aria-pressed":String(!!d.tags[k]),onclick:()=>{ d.tags[k]=!d.tags[k]; b.setAttribute("aria-pressed",String(d.tags[k])); }},l); tagRow.append(b); });
   const inp = h("input",{type:"number",id:"walkMin",min:"5",max:"300",step:"5",value:String(d.minutes),"aria-label":"Minuter promenad",style:"width:90px"});
   inp.addEventListener("input",()=>d.minutes=Number(inp.value));
+  const days = recentDays(14); if(!days.includes(d.date)) d.date = today();
+  const daySel = h("select",{id:"walkDay","aria-label":"Dag för promenaden"}, ...days.map((ds,i)=>h("option",{value:ds, selected:ds===d.date||null}, i===0?`Idag, ${fmtDate(ds)}`:i===1?`Igår, ${fmtDate(ds)}`:fmtDate(ds))));
+  daySel.addEventListener("change",()=>d.date=daySel.value);
   return h("div",{class:"card stack"},
     h("h3",{},"Promenad"),
     h("p",{class:"small muted"},"Utanför 45-minuterstaket. Du går redan mer än 150 min i veckan, så nu är målet att höja tempot ibland. Veckans mål:"),
@@ -587,8 +631,10 @@ function walkCard(){
     h("div",{}, h("button",{onclick:runIntervals}, `Starta intervallguide, ${intervalMinutes(c)} min`)),
     h("p",{class:"small",style:"font-weight:600"},"Logga promenad (välj det som stämmer)"),
     tagRow,
+    h("div",{class:"row"}, h("span",{class:"small"},"Dag"), daySel),
     h("div",{class:"row"}, inp, h("span",{class:"small"},"min"), h("button",{class:"primary",onclick:async()=>{ const m=Number(inp.value); if(!(m>0)){ toast("Fyll i antal minuter"); return; }
-      const e={type:"walk",date:today(),ts:Date.now(),minutes:m,tags:{...d.tags}}; S.logs.unshift(e); S.walkDraft=null; await store.add("logs",e); toast(`${m} min promenad sparad`); render(); }},"Spara")));
+      const date = daySel.value || today();
+      const e={type:"walk",date,ts:Date.now(),minutes:m,tags:{...d.tags}}; S.logs.unshift(e); S.walkDraft=null; await store.add("logs",e); toast(date===today()?`${m} min promenad sparad`:`${m} min promenad sparad på ${fmtDate(date)}`); render(); }},"Spara")));
 }
 function weekDays(){ const d=new Date(); const dow=(d.getDay()+6)%7; const mon=new Date(d.getFullYear(),d.getMonth(),d.getDate()-dow); return Array.from({length:7},(_,i)=>isoDate(new Date(mon.getFullYear(),mon.getMonth(),mon.getDate()+i))); }
 function walkMinutesWeek(days){ return S.logs.filter(l=>l.type==="walk" && days.includes(l.date)).reduce((a,l)=>a+(l.minutes||0),0); }
@@ -687,7 +733,7 @@ async function finishSession(){
   S.logs.unshift(entry);
   applyProgression(entry);
   await store.add("logs", entry); await store.saveState();
-  S.session = null; wake(false); render(); window.scrollTo(0,0);
+  S.session = null; S.pick = null; wake(false); render(); window.scrollTo(0,0);
   const fresh = S.state.notices[0];
   toast(fresh && fresh!==before ? "Passet sparat. Programmet har justerats." : "Passet sparat. Bra jobbat!");
 }
@@ -729,15 +775,33 @@ function stopTimer(){ clearInterval(timerInt); timerInt=null; const b=$("#timer"
 function viewWeek(v){
   const st = S.state, days = weekDays(), t = today();
   v.append(h("h2",{},"Veckoschema"), h("p",{class:"muted small"},`${PHASES[st.phase].name} (${PHASES[st.phase].weeks}). ${PHASES[st.phase].note}`));
-  const list = h("div",{class:"week"});
+  const wp = weekPlan(), list = h("div",{class:"week"});
   days.forEach(ds=>{
-    const p = plannedFor(ds), dn = doneOn(ds), d = parseISO(ds);
+    const p = plannedFor(ds), dn = doneOn(ds), d = parseISO(ds), slot = wp.slots.find(s=>s.date===ds);
+    const own = slot && slot.by && slot.by.date===ds ? slot.by : null;
+    let state, mark = h("span",{class:"small muted"}, ds<t && !dn.length ? "–" : "");
+    if(slot && slot.by){
+      mark = h("span",{class:"ok"},"✓");
+      state = slot.by.date===ds ? h("div",{class:"small ok"},"Gjort") : h("div",{class:"small ok"}, slot.by.date>ds ? `Togs igen ${dayShort(slot.by.date)}` : `Gjordes i förväg ${dayShort(slot.by.date)}`);
+    } else if(slot && ds<t) state = h("div",{class:"small",style:"color:var(--warn)"},"Inte gjort");
+    else state = h("div",{class:"small muted"}, p?`ca ${estMinutes(p,st.phase,st.steps,st.settings.floor)} min`:"Promenad om du vill");
+    if(!p && dn.length) mark = h("span",{class:"ok"},"✓");
+    const blev = dn.length && !(dn.length===1 && own) ? h("div",{class:"small",style:"color:var(--accent);font-weight:600"}, "Blev: " + dn.map(l=>{
+      const s = wp.slotOf.get(l), name = TEMPLATES[l.template]?.name || l.template;
+      if(l.template==="P" || !s) return `${name} (extra)`;
+      if(s.date===ds) return name;
+      return `${name} (${DAYGEN[parseISO(s.date).getDay()]}${s.date>ds?", i förväg":""})`;
+    }).join(" + ")) : null;
+    let picker = null;
+    if(ds===t){ const pick = pickFor(wp);
+      picker = h("div",{class:"stack",style:"grid-column:1/-1;gap:6px"}, planNote(wp, pick),
+        h("div",{class:"row"}, passSelect(wp, pick), h("button",{class:"primary",onclick:()=>startSession(pickFor(wp))}, doneOn(t).some(l=>l.template===pick)?"Gör igen":"Starta"))); }
     list.append(h("div",{class:"day"+(ds===t?" today":"")},
       h("div",{}, h("div",{class:"d"},DAYNAMES[d.getDay()]), h("div",{class:"small muted"}, String(d.getDate()))),
-      h("div",{}, h("div",{style:"font-weight:600"}, p?TEMPLATES[p].name:"Vila"), h("div",{class:"small muted"}, p?`ca ${estMinutes(p,st.phase,st.steps,st.settings.floor)} min`:"Promenad om du vill")),
-      dn.length ? h("span",{class:"ok"},"✓") : (p && ds>=t ? h("button",{class:"chip",onclick:()=>startSession(p)},"Starta") : h("span",{class:"small muted"},ds<t?"–":""))));
+      h("div",{}, h("div",{class:"small muted"}, "Tänkt"), h("div",{style:"font-weight:600"}, p?TEMPLATES[p].name:"Vila"), blev, state),
+      ...[mark, picker].filter(Boolean)));
   });
-  v.append(list);
+  v.append(list, h("p",{class:"small muted"},"Missar du ett pass är det förvalt nästa dag, så att du kommer i fas igen. Du kan alltid välja ett annat pass."));
   v.append(h("div",{class:"sec-label"},h("h3",{},"Alla pass")));
   Object.entries(TEMPLATES).forEach(([k,T])=>{
     const det = h("details",{}, h("summary",{},"Visa övningar"), h("ul",{class:"small",style:"margin:0;padding-left:1.2em"}, ...T.items.map(id=>{ const s=Math.min(st.steps[id].step, maxStep(EX[id],st.settings.floor)); return h("li",{}, `${EX[id].name}: ${EX[id].steps[s-1].n} (${doseFor(id,s-1,st.phase,T.light).text})`); })));
@@ -849,7 +913,7 @@ function viewLog(v){
   }
   v.append(h("div",{class:"sec-label"},h("h3",{},"Senaste passen")));
   if(!S.logs.length) v.append(h("div",{class:"card"}, h("p",{class:"muted"},"Inga pass ännu. När du sparar ditt första pass dyker det upp här med datum, tid och hur det kändes.")));
-  S.logs.slice(0,40).forEach(l=>{
+  [...S.logs].sort((a,b)=>b.date.localeCompare(a.date) || b.ts-a.ts).slice(0,40).forEach(l=>{
     if(l.type==="walk"){ v.append(h("div",{class:"card kv"}, h("span",{},`${fmtDate(l.date)} · Promenad${l.tags?WALK_TAGS.filter(([k])=>l.tags[k]).map(([,t])=>" · "+t).join(""):""}`), h("span",{class:"dose"},`${l.minutes} min`))); return; }
     const done = l.items.filter(i=>i.done).length, pain = l.items.filter(i=>i.pain).map(i=>EX[i.id].name);
     v.append(h("div",{class:"card stack"},

@@ -373,7 +373,7 @@ const store = {
 };
 
 /* ---------------- Tillstånd ---------------- */
-const S = { state:null, logs:[], tests:[], tab:"idag", session:null, view:null, editTest:null, pick:null };
+const S = { state:null, logs:[], tests:[], tab:"idag", session:null, paused:false, view:null, editTest:null, pick:null };
 const today = () => isoDate(new Date());
 function isoDate(d){ const z=n=>String(n).padStart(2,"0"); return `${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())}`; }
 function parseISO(s){ const [y,m,d]=s.split("-").map(Number); return new Date(y,m-1,d); }
@@ -549,9 +549,10 @@ function planNote(wp, pick){
 }
 
 function viewToday(v){
-  if(S.session){ v.append(viewSession()); return; }
+  if(S.session && !S.paused){ v.append(viewSession()); return; }
   const st = S.state, t = today(), plan = plannedFor(t), done = doneOn(t);
   // banners
+  if(S.session) v.append(pausedCard());
   if(st.updateFlag) v.append(updateBanner());
   if(store.mode!=="db" && S.logs.length && (!st.lastBackup || daysBetween(st.lastBackup, t) >= 7)) v.append(backupBanner());
   const lastTest = S.tests[0];
@@ -660,31 +661,93 @@ function progressSummary(){
 }
 
 /* ---------- Pass ---------- */
+// Ett påbörjat pass sparas i webbläsaren efter varje ändring, så att det finns kvar om appen
+// stängs eller laddas om. Det går att spara senare och läggs då på dagen man väljer.
+const DRAFT_KEY = "smidigare.session";
+function saveDraft(){ try{ if(S.session) localStorage.setItem(DRAFT_KEY, JSON.stringify(S.session)); }catch(e){} }
+function clearDraft(){ try{ localStorage.removeItem(DRAFT_KEY); }catch(e){} }
+function loadDraft(){
+  try{ const d = JSON.parse(localStorage.getItem(DRAFT_KEY) || "null");
+    if(!d || !TEMPLATES[d.template] || !Array.isArray(d.items)) return null;
+    d.items = d.items.filter(i=>EX[i.id]); d.date = d.date || isoDate(new Date(d.start)); d.active = d.active || 0; d.last = d.last || d.start;
+    return d.items.length ? d : null;
+  }catch(e){ return null; }
+}
+function hasData(ses){ return !!ses && (ses.items.some(i=>i.done||i.pain) || ses.stiffBefore!=null || ses.stiffAfter!=null || ses.rpe!=null || !!ses.notes); }
+// Aktiv tid räknas mellan trycken, högst 20 minuter per uppehåll, så att ett pass som
+// sparas dagar senare inte får dagar som längd.
+function touch(){
+  const ses = S.session; if(!ses) return; const now = Date.now();
+  ses.active = (ses.active||0) + Math.min(Math.max(0, now-(ses.last||now)), 20*60000); ses.last = now;
+  if(isoDate(new Date(now))===ses.date) ses.dayLast = now;
+  saveDraft();
+}
+function fmtDay(ds){ return fmtDate(ds).replace(/\.$/,""); }
+function fmtTime(ms){ return new Date(ms).toLocaleTimeString("sv-SE",{hour:"2-digit",minute:"2-digit"}); }
 function startSession(tpl){
-  const T = TEMPLATES[tpl], st = S.state;
-  S.session = { template:tpl, start:Date.now(), stiffBefore:null, stiffAfter:null, rpe:null, notes:"",
+  if(hasData(S.session)){ S.tab="idag"; render(); window.scrollTo(0,0); toast("Spara eller släng det påbörjade passet först"); return; }
+  const T = TEMPLATES[tpl], st = S.state, now = Date.now();
+  S.session = { template:tpl, start:now, date:today(), last:now, dayLast:now, active:0, stiffBefore:null, stiffAfter:null, rpe:null, notes:"",
     items: T.items.map(id=>({ id, step: Math.min(st.steps[id].step, maxStep(EX[id], st.settings.floor)), done:false, rating:null, pain:false })) };
+  S.paused = false; saveDraft();
   wake(true); S.tab="idag"; render(); window.scrollTo(0,0);
+}
+function closeSession(){
+  stopTimer(); wake(false);
+  if(hasData(S.session)){ S.paused = true; saveDraft(); toast("Passet är pausat. Det du fyllt i finns kvar."); }
+  else { S.session = null; S.paused = false; clearDraft(); }
+  render(); window.scrollTo(0,0);
+}
+function pausedCard(){
+  const ses = S.session, T = TEMPLATES[ses.template], n = ses.items.filter(i=>i.done).length;
+  const btns = h("div",{class:"row"});
+  const normal = ()=>{ btns.innerHTML = ""; btns.append(
+    h("button",{class:"primary",onclick:()=>{ S.paused=false; S.session.last=Date.now(); saveDraft(); S.tab="idag"; wake(true); render(); window.scrollTo(0,0); }},"Fortsätt och spara"),
+    h("button",{class:"ghost",onclick:()=>{ btns.innerHTML = ""; btns.append(h("span",{class:"small"},"Släng det du fyllt i?"),
+      h("button",{onclick:()=>{ S.session=null; S.paused=false; clearDraft(); render(); toast("Passet är slängt"); }},"Ja, släng"),
+      h("button",{class:"ghost",onclick:normal},"Behåll")); }},"Släng")); };
+  normal();
+  return h("div",{class:"banner sun stack"}, h("span",{class:"eyebrow"},"Påbörjat pass, inte sparat"), h("h3",{},T.name),
+    h("p",{class:"small"}, `Påbörjat ${ses.date===today()?"idag":fmtDay(ses.date)} kl ${fmtTime(ses.start)}. ${n} av ${ses.items.length} övningar ifyllda. Det du fyllt i finns kvar, och du väljer dag när du sparar.`), btns);
+}
+function dayOptions(cur, extra){
+  const days = recentDays(14); if(extra && !days.includes(extra)) days.push(extra);
+  return days.map((ds,i)=>h("option",{value:ds, selected:ds===cur||null}, ds===today()?`Idag, ${fmtDate(ds)}`:i===1?`Igår, ${fmtDate(ds)}`:fmtDate(ds)));
 }
 const CAT_LABEL = {warm:"Uppvärmning", mob:"Rörlighet i rörelse", str:"Styrka i fullt rörelseomfång", bal:"Balans", stretch:"Stretch (håll stilla, andas lugnt)", breath:"Nedvarvning"};
 function viewSession(){
   const ses = S.session, T = TEMPLATES[ses.template], st = S.state;
   const box = h("div",{class:"stack"});
-  box.append(h("div",{class:"row",style:"justify-content:space-between"}, h("div",{}, h("span",{class:"eyebrow"},`${PHASES[st.phase].name}`), h("h2",{},T.name)), h("button",{class:"ghost",onclick:()=>{ stopTimer(); S.session=null; wake(false); render(); }},"Avbryt")));
-  box.append(h("div",{class:"card stack"}, h("p",{class:"small",style:"font-weight:600"},"Hur stel känner du dig just nu? (1 = smidig, 5 = mycket stel)"), scale5(ses.stiffBefore, v=>{ ses.stiffBefore=v; })));
+  box.append(h("div",{class:"row",style:"justify-content:space-between"}, h("div",{}, h("span",{class:"eyebrow"},`${PHASES[st.phase].name}`), h("h2",{},T.name)), h("button",{class:"ghost",onclick:closeSession},"Stäng")));
+  if(ses.date!==today()) box.append(h("div",{class:"banner sun"}, h("p",{class:"small"}, h("b",{},`Påbörjat ${fmtDay(ses.date)}. `), "Det du fyllde i finns kvar. Passet sparas på den dag du väljer längst ned.")));
+  box.append(h("div",{class:"card stack"}, h("p",{class:"small",style:"font-weight:600"},"Hur stel känner du dig just nu? (1 = smidig, 5 = mycket stel)"), scale5(ses.stiffBefore, v=>{ ses.stiffBefore=v; touch(); })));
   let lastCat = null;
   ses.items.forEach((it, idx)=>{
     const ex = EX[it.id];
     if(ex.cat !== lastCat){ lastCat = ex.cat; box.append(h("div",{class:"sec-label"}, h("h3",{},CAT_LABEL[ex.cat]))); }
     box.append(exCard(it, idx));
   });
-  const ta = h("textarea",{id:"sesNotes",placeholder:"Anteckning (valfritt): hur kändes det, något som störde?"}); ta.value = ses.notes; ta.addEventListener("input",()=>ses.notes=ta.value);
+  const ta = h("textarea",{id:"sesNotes",placeholder:"Anteckning (valfritt): hur kändes det, något som störde?"}); ta.value = ses.notes; ta.addEventListener("input",()=>{ ses.notes=ta.value; touch(); });
+  const t = today(), def = ses.saveDate || ses.date || t;
+  const daySel = h("select",{id:"sesDay","aria-label":"Dag för passet"}, ...dayOptions(def, ses.date));
+  const rest = h("div",{class:"stack",id:"sesRest"},
+    h("p",{class:"small muted"},"Minns du inte hur en övning kändes? Övningar utan betyg räknas som gjorda men flyttar inte stegen upp eller ned."),
+    h("div",{}, h("button",{onclick:()=>{ ses.items.forEach((it,i)=>{ if(!it.done){ it.done=true; it.rating=null; refreshCard(i); } }); toast("Resten är markerat som gjort, utan betyg"); }},"Markera resten som gjorda, utan betyg")));
+  rest.hidden = !((def<t || ses.date<t) && ses.items.some(i=>!i.done));
+  daySel.addEventListener("change",()=>{ ses.saveDate = daySel.value; saveDraft(); updateRest(); });
   box.append(h("div",{class:"card stack"},
-    h("p",{class:"small",style:"font-weight:600"},"Hur stel känner du dig nu, efter passet?"), scale5(ses.stiffAfter, v=>{ ses.stiffAfter=v; }),
+    h("p",{class:"small",style:"font-weight:600"},"Hur stel känner du dig nu, efter passet?"), scale5(ses.stiffAfter, v=>{ ses.stiffAfter=v; touch(); }),
     h("p",{class:"small",style:"font-weight:600"},"Hur ansträngande var passet? (0 = vila, 10 = max)"), rpeScale(ses),
     ta,
+    h("div",{class:"row"}, h("span",{class:"small",style:"font-weight:600"},"Dag"), daySel),
+    rest,
     h("button",{class:"primary",onclick:finishSession},"Spara passet")));
   return box;
+}
+// Knappen för övningar utan betyg visas bara när passet gäller en dag som redan varit.
+function updateRest(){
+  const r = $("#sesRest"), sel = $("#sesDay"), ses = S.session, t = today(); if(!r || !ses) return;
+  r.hidden = !(((sel && sel.value<t) || ses.date<t) && ses.items.some(i=>!i.done));
 }
 function scale5(val, set){
   const r = h("div",{class:"row"});
@@ -693,7 +756,7 @@ function scale5(val, set){
 }
 function rpeScale(ses){
   const r = h("div",{class:"row"});
-  for(let i=0;i<=10;i++){ const b=h("button",{class:"chip","aria-pressed":String(ses.rpe===i),style:"min-width:40px",onclick:()=>{ ses.rpe=i; r.querySelectorAll("button").forEach((x,j)=>x.setAttribute("aria-pressed",String(j===i))); }},String(i)); r.append(b); }
+  for(let i=0;i<=10;i++){ const b=h("button",{class:"chip","aria-pressed":String(ses.rpe===i),style:"min-width:40px",onclick:()=>{ ses.rpe=i; touch(); r.querySelectorAll("button").forEach((x,j)=>x.setAttribute("aria-pressed",String(j===i))); }},String(i)); r.append(b); }
   return r;
 }
 function exCard(it, idx){
@@ -721,21 +784,25 @@ function exCard(it, idx){
   card.append(r);
   return card;
 }
-function refreshCard(idx){ const old = $("#ex-"+idx); if(old) old.replaceWith(exCard(S.session.items[idx], idx)); }
+function refreshCard(idx){ const old = $("#ex-"+idx); if(old) old.replaceWith(exCard(S.session.items[idx], idx)); if(S.session){ touch(); updateRest(); } }
 async function finishSession(){
   const ses = S.session; stopTimer();
   const done = ses.items.filter(i=>i.done).length;
   if(done === 0){ toast("Markera minst en övning som gjord"); return; }
-  const entry = { type:"session", date:today(), ts:Date.now(), template:ses.template, phase:S.state.phase,
-    minutes: Math.max(1, Math.round((Date.now()-ses.start)/60000)), stiffBefore:ses.stiffBefore, stiffAfter:ses.stiffAfter, rpe:ses.rpe, notes:ses.notes,
+  touch();
+  const t = today(), sel = $("#sesDay"), date = (sel && sel.value) || ses.saveDate || ses.date || t;
+  // Tidsstämpeln hamnar på den valda dagen, så att ordningen i veckan och historiken stämmer.
+  const ts = date===t ? Date.now() : date===ses.date && ses.dayLast ? ses.dayLast : parseISO(date).getTime() + 18*3600000;
+  const entry = { type:"session", date, ts, template:ses.template, phase:S.state.phase,
+    minutes: Math.max(1, Math.round((ses.active||0)/60000)), stiffBefore:ses.stiffBefore, stiffAfter:ses.stiffAfter, rpe:ses.rpe, notes:ses.notes,
     items: ses.items.map(i=>({id:i.id, step:i.step, done:i.done, rating:i.rating, pain:i.pain})) };
   const before = S.state.notices.length ? S.state.notices[0] : null;
   S.logs.unshift(entry);
   applyProgression(entry);
   await store.add("logs", entry); await store.saveState();
-  S.session = null; S.pick = null; wake(false); render(); window.scrollTo(0,0);
-  const fresh = S.state.notices[0];
-  toast(fresh && fresh!==before ? "Passet sparat. Programmet har justerats." : "Passet sparat. Bra jobbat!");
+  S.session = null; S.paused = false; S.pick = null; clearDraft(); wake(false); render(); window.scrollTo(0,0);
+  const fresh = S.state.notices[0], on = date===t ? "" : ` på ${fmtDay(date)}`;
+  toast(fresh && fresh!==before ? `Passet sparat${on}. Programmet har justerats.` : `Passet sparat${on}. Bra jobbat!`);
 }
 
 /* ---------- Timer ---------- */
@@ -775,6 +842,7 @@ function stopTimer(){ clearInterval(timerInt); timerInt=null; const b=$("#timer"
 function viewWeek(v){
   const st = S.state, days = weekDays(), t = today();
   v.append(h("h2",{},"Veckoschema"), h("p",{class:"muted small"},`${PHASES[st.phase].name} (${PHASES[st.phase].weeks}). ${PHASES[st.phase].note}`));
+  if(S.session) v.append(S.paused ? pausedCard() : h("div",{class:"banner sun"}, h("p",{class:"small"}, h("b",{},"Ett pass pågår. "), "Det finns under Idag."), h("div",{}, h("button",{onclick:()=>go("idag")},"Till passet"))));
   const wp = weekPlan(), list = h("div",{class:"week"});
   days.forEach(ds=>{
     const p = plannedFor(ds), dn = doneOn(ds), d = parseISO(ds), slot = wp.slots.find(s=>s.date===ds);
@@ -1066,7 +1134,7 @@ function backupBox(){
 
 /* ---------- Start ---------- */
 $("#settingsBtn").addEventListener("click",()=>{ if(S.state && S.state.onboarded){ S.tab="settings"; render(); window.scrollTo(0,0); } });
-document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible" && S.session) wake(true); });
+document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible" && S.session && !S.paused) wake(true); else if(document.visibilityState==="hidden") saveDraft(); });
 (async function boot(){
   renderTabs();
   await store.init();
@@ -1074,6 +1142,11 @@ document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==
   S.state = d.state ? migrate(d.state) : newState();
   S.logs = d.logs.sort((a,b)=>b.ts-a.ts); S.tests = d.tests.sort((a,b)=>b.ts-a.ts);
   if(S.state.onboarded){ checkPhase(); }
+  // Ett påbörjat pass från idag öppnas igen direkt. Ett från en tidigare dag visas som pausat.
+  const draft = loadDraft();
+  if(draft && draft.date===today()){ S.session = draft; S.paused = false; }
+  else if(draft && hasData(draft)){ S.session = draft; S.paused = true; }
+  else clearDraft();
   render();
 })();
 </script>

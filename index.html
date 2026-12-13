@@ -381,20 +381,136 @@ function daysBetween(a,b){ return Math.round((parseISO(b)-parseISO(a))/86400000)
 function fmtDate(s){ const d=parseISO(s); return d.toLocaleDateString("sv-SE",{weekday:"short",day:"numeric",month:"short"}); }
 function newState(){
   const steps = {}; Object.keys(EX).forEach(id=>steps[id]={step:1,easy:0,hard:0});
-  return { v:1, startDate:today(), phase:0, phaseStart:today(), steps, settings:{floor:false, walk:true}, notices:[], onboarded:false, updateFlag:false };
+  return { v:1, startDate:today(), phase:0, phaseStart:today(), steps, settings:{floor:false, walk:true}, notices:[], onboarded:false, updateFlag:false, sick:[], sickSeen:null };
 }
+const isYmd = v => typeof v==="string" && /^\d{4}-\d\d-\d\d$/.test(v);
 function migrate(st){
   Object.keys(EX).forEach(id=>{ if(!st.steps[id]) st.steps[id]={step:1,easy:0,hard:0}; });
   st.settings = Object.assign({floor:false, walk:true}, st.settings||{});
   st.notices = st.notices || [];
+  st.sick = (Array.isArray(st.sick) ? st.sick : []).filter(r=>r && isYmd(r.from) && isYmd(r.to))
+    .map(r=>({id:String(r.id||r.from), from:r.from<=r.to?r.from:r.to, to:r.from<=r.to?r.to:r.from, fever:!!r.fever, recover:r.recover>=0?r.recover:(r.fever?3:1), shift:r.shift>0?r.shift:0}));
+  st.sickSeen = st.sickSeen || null;
   return st;
 }
 function sessionLogs(){ return S.logs.filter(l=>l.type==="session"); }
+// Sjukdagar räknas inte: målet (5 pass i veckan) gäller bara de friska dagarna.
 function adherence14(){
   const t = today();
   const n = sessionLogs().filter(l=>{ const d=daysBetween(l.date,t); return d>=0 && d<14 && l.template!=="P"; });
   const days = new Set(n.map(l=>l.date)).size;
-  return Math.min(1, days/10); // 5 planerade pass per vecka
+  const sick = recentDays(14).filter(isSickDay).length;
+  return Math.min(1, days/Math.max(1, 10*(14-sick)/14)); // 5 planerade pass per vecka
+}
+
+/* ------------- Sjukdom -------------
+   Markerade sjukdagar räknas inte som missade pass och pausar fasen. Efter sjukdomen är det
+   lätta passet förvalt i några dagar (3 efter feber, annars 1). Perioden delas med Stångloggen
+   genom en gemensam nyckel i localStorage (samma ursprung, mrlundvik.github.io). */
+const SICK_KEY = "traning.sjuk";
+function sickList(){ return (S.state && S.state.sick) || []; }
+function addDaysISO(ds, n){ const d = parseISO(ds); d.setDate(d.getDate()+n); return isoDate(d); }
+function sickOn(ds){ return sickList().find(r=>r.from<=ds && ds<=r.to) || null; }
+function isSickDay(ds){ return !!sickOn(ds); }
+function recoveryOn(ds){
+  if(isSickDay(ds)) return null;
+  for(const r of sickList()){ const d = daysBetween(r.to, ds); if(d>=1 && d<=r.recover) return {r, day:d}; }
+  return null;
+}
+function excusedDay(ds){ return isSickDay(ds) ? "sick" : recoveryOn(ds) ? "recover" : null; }
+function fmtSickRange(r){ return r.from===r.to ? fmtDay(r.from) : `${fmtDay(r.from)} – ${fmtDay(r.to)}`; }
+function readSharedSick(){ try{ const o = JSON.parse(localStorage.getItem(SICK_KEY)||"null"); return o && o.id && isYmd(o.from) && isYmd(o.to) ? o : null; }catch(e){ return null; } }
+function sharedSickOffer(){
+  const o = readSharedSick(), st = S.state;
+  if(!o || o.app==="smidigare" || o.id===st.sickSeen || sickList().some(r=>r.id===o.id)) return null;
+  return daysBetween(o.to, today()) <= 14 ? o : null;
+}
+function addSick(o, share){
+  const st = S.state;
+  // Fasen pausas med antalet sjukdagar sedan fasstart som inte redan är markerade.
+  let shift = 0;
+  for(let ds=o.from; ds<=o.to; ds=addDaysISO(ds,1)){ if(ds>=st.phaseStart && !isSickDay(ds)) shift++; }
+  const rec = {id:o.id || Date.now().toString(36)+Math.random().toString(36).slice(2,6), from:o.from, to:o.to, fever:!!o.fever, recover:o.fever?3:1, shift};
+  st.sick = sickList().concat(rec).slice(-20);
+  if(shift) st.phaseStart = addDaysISO(st.phaseStart, shift);
+  st.sickSeen = rec.id;
+  if(share){ try{ localStorage.setItem(SICK_KEY, JSON.stringify({id:rec.id, from:rec.from, to:rec.to, fever:rec.fever, app:"smidigare"})); }catch(e){} }
+  st.updateFlag = needsUpdate();
+  return rec;
+}
+function removeSick(id){
+  const st = S.state, r = sickList().find(x=>x.id===id); if(!r) return;
+  st.sick = sickList().filter(x=>x!==r);
+  if(r.shift) st.phaseStart = addDaysISO(st.phaseStart, -r.shift);
+  store.saveState(); render(); toast("Sjukmarkeringen är borttagen");
+}
+function openSickForm(pre){
+  const t = today(), y = addDaysISO(t,-1), last = sessionLogs().find(l=>l.template!=="P");
+  let from = last ? addDaysISO(last.date, 1) : addDaysISO(t,-6);
+  if(from > y) from = y;
+  if(daysBetween(from, t) > 30) from = addDaysISO(t,-6);
+  S.sickForm = pre ? {...pre} : {from, to:y, fever:null};
+  S.tab = "idag"; render(); window.scrollTo(0,0);
+}
+async function saveSick(){
+  const f = S.sickForm;
+  if(!isYmd(f.from) || !isYmd(f.to)){ toast("Fyll i båda datumen"); return; }
+  if(f.fever==null){ toast("Välj om du hade feber"); return; }
+  const old = f.id && sickList().find(x=>x.id===f.id);
+  if(old){ S.state.sick = sickList().filter(x=>x!==old); if(old.shift) S.state.phaseStart = addDaysISO(S.state.phaseStart, -old.shift); }
+  const r = addSick(f, true);
+  S.sickForm = null; S.pick = null;
+  await store.saveState(); render(); window.scrollTo(0,0);
+  toast(r.to>=today() ? "Sjukdomen är markerad. Krya på dig!" : `Sjukdomen är markerad. ${r.recover===1?"En dag":r.recover+" dagar"} med lätt pass först.`);
+}
+function sickCard(){
+  const f = S.sickForm, t = today();
+  const from = h("input",{type:"date",id:"sickFrom",value:f.from,max:t});
+  const to = h("input",{type:"date",id:"sickTo",value:f.to,max:t});
+  from.addEventListener("change",()=>{ if(!isYmd(from.value)){ from.value=f.from; return; } f.from = from.value>t?t:from.value; if(f.from>f.to){ f.to=f.from; to.value=f.to; } });
+  to.addEventListener("change",()=>{ if(!isYmd(to.value)){ to.value=f.to; return; } f.to = to.value>t?t:to.value; if(f.from>f.to){ f.from=f.to; from.value=f.from; } });
+  const warn = h("p",{class:"small",hidden:!f.fever},"Träna aldrig med feber. Vänta tills febern har varit borta i minst ett dygn och du känner dig frisk.");
+  const info = h("p",{class:"small muted"});
+  const upd = ()=>{ warn.hidden = !f.fever; const n = f.fever?3:1;
+    info.textContent = f.fever==null ? "" : `Missade pass de dagarna räknas inte, och fasen pausas. Efter sjukdomen är det lätta passet förvalt ${n===1?"en dag":n+" dagar"}, sedan fortsätter programmet som vanligt.`; };
+  const fev = h("div",{class:"row"});
+  [[true,"Ja"],[false,"Nej"]].forEach(([v,l])=>{ const b = h("button",{class:"chip","aria-pressed":String(f.fever===v),onclick:()=>{ f.fever=v; fev.querySelectorAll("button").forEach(x=>x.setAttribute("aria-pressed",String(x===b))); upd(); }},l); fev.append(b); });
+  upd();
+  return h("div",{class:"card stack",id:"sickCard"},
+    h("h3",{}, f.id ? "Ändra sjukperioden" : "Har du varit sjuk?"),
+    h("div",{class:"grid2"}, h("label",{},"Första sjukdagen", from), h("label",{},"Sista sjukdagen", to)),
+    h("p",{class:"small",style:"font-weight:600"},"Hade du feber?"), fev, warn, info,
+    h("div",{class:"row"}, h("button",{class:"primary",onclick:saveSick},"Spara"), h("button",{class:"ghost",onclick:()=>{ S.sickForm=null; render(); }},"Avbryt")));
+}
+function sickBanners(v){
+  const t = today();
+  if(S.sickForm){ v.append(sickCard()); return; }
+  const o = sharedSickOffer();
+  if(o){
+    const n = o.fever?3:1;
+    v.append(h("div",{class:"banner acc"}, h("h3",{},`Sjuk ${fmtSickRange(o)}${o.fever?", med feber":""}?`),
+      h("p",{class:"small"}, `Du markerade det i Stångloggen. Lägg in det här också, så räknas missade pass inte och det lätta passet är förvalt ${n===1?"en dag":n+" dagar"} efteråt.`),
+      h("div",{class:"row"}, h("button",{class:"primary",onclick:async()=>{ addSick(o, false); S.pick=null; await store.saveState(); render(); toast("Sjukdomen är inlagd"); }},"Lägg in"),
+        h("button",{class:"ghost",onclick:async()=>{ S.state.sickSeen=o.id; await store.saveState(); render(); }},"Nej tack"))));
+  }
+  const s = sickOn(t), rc = recoveryOn(t);
+  if(s){
+    v.append(h("div",{class:"banner warn"}, h("h3",{},"Vila och bli frisk"),
+      h("p",{class:"small"}, `Du är markerad som sjuk till och med ${s.to===t?"idag":fmtDay(s.to)}. Missade pass räknas inte. ${s.fever?"Träna aldrig med feber. ":""}Blir du frisk tidigare kan du ändra sista sjukdagen.`),
+      h("div",{}, h("button",{onclick:()=>openSickForm({id:s.id, from:s.from, to:s.to, fever:s.fever})},"Ändra"))));
+  } else if(rc){
+    const back = addDaysISO(rc.r.to, rc.r.recover+1);
+    v.append(h("div",{class:"banner acc"}, h("h3",{},`Återstart efter sjukdom · dag ${rc.day} av ${rc.r.recover}`),
+      h("p",{class:"small"}, `Under återstarten är det lätta passet förvalt. Promenera gärna, men i lugnt tempo, och vänta med intervaller och backar. Från ${fmtDay(back)} fortsätter programmet som vanligt. Känner du dig inte frisk, vila en dag till.`)));
+  } else if(!o){
+    const last = sessionLogs().find(l=>l.template!=="P");
+    const gap = last ? daysBetween(last.date, t) : 0;
+    if(gap >= 5 && !sickList().some(r=>r.to>=last.date)){
+      v.append(h("div",{class:"banner sun"}, h("h3",{},`${gap} dagar sedan förra passet`),
+        h("p",{class:"small"},"Har du varit sjuk? Markera det, så räknas missade pass inte och du startar om med lätta pass."),
+        h("div",{}, h("button",{onclick:()=>openSickForm()},"Jag har varit sjuk"))));
+    }
+  }
 }
 function addNotice(text, kind="acc"){ S.state.notices.unshift({date:today(), text, kind}); S.state.notices = S.state.notices.slice(0,12); }
 
@@ -515,21 +631,25 @@ function dayShort(ds){ return DAYNAMES[parseISO(ds).getDay()].toLowerCase(); }
 // Veckans sex pass i ordning. Varje sparat pass (utom Före golfrundan) bockar av den tidigaste
 // dagen i veckan med samma pass som inte är gjord, i första hand en dag som redan varit.
 // Det första ogjorda passet till och med idag blir förvalt, så att man kommer i fas igen.
+// Dagar då man var sjuk eller startar om efter sjukdom är ursäktade: de förvalls inte nästa dag,
+// och ett pass som görs en sådan dag bockar av den dagen, vilket pass det än är.
 function weekPlan(){
   const days = weekDays(), t = today();
-  const slots = days.filter(ds=>plannedFor(ds)).map(ds=>({date:ds, tpl:plannedFor(ds), by:null}));
+  const slots = days.filter(ds=>plannedFor(ds)).map(ds=>({date:ds, tpl:plannedFor(ds), by:null, excused:excusedDay(ds)}));
   const ses = sessionLogs().filter(l=>days.includes(l.date) && l.template!=="P").sort((a,b)=>a.date.localeCompare(b.date) || a.ts-b.ts);
   const slotOf = new Map();
   for(const l of ses){
+    const same = slots.find(x=>!x.by && x.excused && x.date===l.date);
     const cand = slots.filter(s=>!s.by && s.tpl===l.template);
-    const s = cand.find(x=>x.date<=l.date) || cand[0];
+    const s = same || cand.find(x=>x.date<=l.date) || cand[0];
     if(s){ s.by = l; slotOf.set(l, s); }
   }
-  return { slots, slotOf, next: slots.find(s=>!s.by && s.date<=t) || null };
+  return { slots, slotOf, next: slots.find(s=>!s.by && !s.excused && s.date<=t) || null };
 }
 function pickFor(wp){
   const t = today();
   if(S.pick && S.pick.date===t) return S.pick.tpl;
+  if(excusedDay(t)) return "L";
   return wp.next ? wp.next.tpl : (plannedFor(t) || "L");
 }
 function passSelect(wp, cur){
@@ -553,6 +673,7 @@ function viewToday(v){
   const st = S.state, t = today(), plan = plannedFor(t), done = doneOn(t);
   // banners
   if(S.session) v.append(pausedCard());
+  sickBanners(v);
   if(st.updateFlag) v.append(updateBanner());
   if(store.mode!=="db" && S.logs.length && (!st.lastBackup || daysBetween(st.lastBackup, t) >= 7)) v.append(backupBanner());
   const lastTest = S.tests[0];
@@ -579,6 +700,7 @@ function viewToday(v){
     card.append(h("h2",{},"Vilodag"), h("p",{class:"muted"},"Kroppen anpassar sig under vilan. En promenad eller det lätta passet går bra om du vill röra på dig."),
       h("div",{class:"row"}, h("button",{onclick:()=>startSession("L")},"Lätt pass, ca 15 min")));
   }
+  if(!S.sickForm && !excusedDay(t)) card.append(h("div",{}, h("button",{class:"link",onclick:()=>openSickForm()},"Har du varit sjuk?")));
   v.append(card);
   // golf + promenad
   const extra = h("div",{class:"stack"});
@@ -593,7 +715,7 @@ function viewToday(v){
   // vecka
   const wk = weekDays();
   const doneCount = wp.slots.filter(s=>s.by).length;
-  v.append(h("div",{class:"card kv"}, h("div",{class:"stat"},h("span",{class:"eyebrow"},"Pass denna vecka"),h("b",{},`${doneCount} / ${wp.slots.length}`)),
+  v.append(h("div",{class:"card kv"}, h("div",{class:"stat"},h("span",{class:"eyebrow"},"Pass denna vecka"),h("b",{},`${doneCount} / ${wp.slots.filter(s=>s.by||!s.excused).length}`)),
     h("div",{class:"stat"},h("span",{class:"eyebrow"},"Promenad i veckan"),h("b",{},`${walkMinutesWeek(wk)} min`)),
     h("div",{class:"stat"},h("span",{class:"eyebrow"},"Fas"),h("b",{},String(st.phase+1)))));
 }
@@ -626,6 +748,7 @@ function walkCard(){
   return h("div",{class:"card stack"},
     h("h3",{},"Promenad"),
     h("p",{class:"small muted"},"Utanför 45-minuterstaket. Du går redan mer än 150 min i veckan, så nu är målet att höja tempot ibland. Veckans mål:"),
+    excusedDay(today()) ? h("p",{class:"small",style:"color:var(--warn);font-weight:600"},"Gå lugnt tills programmet är igång igen efter sjukdomen. Vänta med intervaller och backar.") : null,
     goals,
     h("details",{}, h("summary",{},"Så går du en intervallpromenad"),
       h("p",{class:"small"}, `Värm upp i 5 min i vanligt tempo. Gå sedan så fort du kan utan att springa i ${fmtSec(c.fast)}. Du ska bara orka säga korta meningar, ungefär 7 av 10 i ansträngning. Gå lugnt i 2 min och upprepa ${c.n} gånger. Varva ned i 3 min, totalt cirka ${intervalMinutes(c)} min. Intervallerna blir längre när du går upp en fas. Lägger du de snabba delarna i en uppförsbacke eller trappa bockar du av båda målen på samma promenad.`)),
@@ -851,7 +974,9 @@ function viewWeek(v){
     if(slot && slot.by){
       mark = h("span",{class:"ok"},"✓");
       state = slot.by.date===ds ? h("div",{class:"small ok"},"Gjort") : h("div",{class:"small ok"}, slot.by.date>ds ? `Togs igen ${dayShort(slot.by.date)}` : `Gjordes i förväg ${dayShort(slot.by.date)}`);
-    } else if(slot && ds<t) state = h("div",{class:"small",style:"color:var(--warn)"},"Inte gjort");
+    } else if(slot && slot.excused==="sick") state = h("div",{class:"small muted"},"Sjuk, räknas inte");
+    else if(slot && slot.excused==="recover") state = h("div",{class:"small muted"}, ds<t ? "Återstart efter sjukdom, räknas inte" : "Återstart: lätt pass förvalt");
+    else if(slot && ds<t) state = h("div",{class:"small",style:"color:var(--warn)"},"Inte gjort");
     else state = h("div",{class:"small muted"}, p?`ca ${estMinutes(p,st.phase,st.steps,st.settings.floor)} min`:"Promenad om du vill");
     if(!p && dn.length) mark = h("span",{class:"ok"},"✓");
     const blev = dn.length && !(dn.length===1 && own) ? h("div",{class:"small",style:"color:var(--accent);font-weight:600"}, "Blev: " + dn.map(l=>{
@@ -1018,6 +1143,13 @@ function viewKnow(v){
       h("p",{},"Lite obehag och sträckkänsla är okej. Använd en skala 0–10:"),
       h("ul",{}, h("li",{},"0–3: fortsätt."), h("li",{},"4–5: minska rörelsen eller gå ned ett steg."), h("li",{},"Över 5, eller smärta som sitter kvar nästa morgon: hoppa över övningen och markera Gjorde ont.")),
       h("p",{},"Avbryt direkt vid bröstsmärta, yrsel, ovanlig andnöd, domningar eller skarp, strålande smärta. Håll aldrig andan i styrkeövningarna: andas ut när du tar i.")),
+    sec("Efter sjukdom",
+      h("ul",{},
+        h("li",{},"Träna aldrig med feber. En infektion kan ge inflammation i hjärtmuskeln, och risken är störst tidigt i infektionen och när den är kraftig."),
+        h("li",{},"Vänta tills febern har varit borta i minst ett dygn och du känner dig frisk. Börja med några lätta dagar och öka sedan."),
+        h("li",{},"Markera sjukdagarna med Har du varit sjuk? under Idag. Missade pass räknas då inte, fasen pausas och det lätta passet är förvalt några dagar efteråt: tre dagar efter feber, annars en."),
+        h("li",{},"Avbryt och kontakta vården om du får bröstsmärta, hjärtklappning, ovanlig andfåddhet eller yrsel.")),
+      h("p",{class:"ref"},"Källa: 1177, Kan man träna fast man är lite sjuk?")),
     sec("Golf: det som gör mest skillnad",
       h("ul",{},
         h("li",{},"Rotation i bröstryggen (Bålrotation, Öppna boken, Bröstöppnare) ger en längre baksving utan att ländryggen tar stryk."),
@@ -1058,6 +1190,12 @@ function viewSettings(){
   box.append(h("div",{class:"card stack"}, h("h3",{},"Dina data"),
     h("p",{class:"small muted"}, store.mode==="db" ? "Sparas privat på ditt Claude-konto, så de finns kvar på alla enheter där du är inloggad." : "Sparas bara i den här webbläsaren på den här enheten. Spara en säkerhetskopia till Google Drive varje vecka, och innan du byter telefon. Appen påminner dig."),
     h("details",{}, h("summary",{},"Sammanfattning till Claude"), h("p",{class:"small"},"Kopiera och klistra in i en chatt med Claude när du vill få programmet uppdaterat."), (()=>{ const a=h("textarea",{readonly:true,id:"sumTxt2"}, progressSummary()); return h("div",{class:"stack"}, a, h("div",{},h("button",{onclick:()=>copyText(a.value,a)},"Kopiera"))); })())));
+  const sl = sickList().slice().reverse().slice(0,5);
+  box.append(h("div",{class:"card stack"}, h("h3",{},"Sjukdom"),
+    h("p",{class:"small muted"},"Sjukdagar räknas inte som missade pass, och fasen pausas de dagarna. Efteråt är det lätta passet förvalt i tre dagar efter feber, annars en dag. Markerar du sjukdom i Stångloggen frågar appen om du vill lägga in den här också."),
+    ...sl.map(r=>h("div",{class:"kv small",style:"align-items:center"}, h("span",{}, `${fmtSickRange(r)}${r.fever?", feber":""}`),
+      h("div",{class:"row"}, h("button",{class:"ghost",onclick:()=>openSickForm({id:r.id, from:r.from, to:r.to, fever:r.fever})},"Ändra"), h("button",{class:"ghost",onclick:()=>removeSick(r.id)},"Ta bort")))),
+    h("div",{}, h("button",{onclick:()=>openSickForm()},"Jag har varit sjuk"))));
   box.append(backupCard());
   // nollställ
   const confirmRow = h("div",{class:"row",hidden:true}, h("span",{class:"small"},"Allt raderas. Säker?"), h("button",{onclick:async()=>{ for(const l of S.logs) await store.remove("logs",l); for(const t of S.tests) await store.remove("tests",t); S.logs=[]; S.tests=[]; S.state=newState(); await store.saveState(); go("idag"); }},"Ja, radera allt"), h("button",{onclick:()=>confirmRow.hidden=true},"Avbryt"));
